@@ -1,0 +1,188 @@
+<!doctype html>
+<html><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  :root{--green:#0B6B4F;--dark:#084C39;--turmeric:#F4B400;--chilli:#C8372D;--ink:#0F2A24;--muted:#566B64;}
+  *{box-sizing:border-box}
+  html,body{margin:0;background:transparent;font-family:'Hind Madurai','Noto Sans Tamil',system-ui,sans-serif;color:var(--ink);}
+  #app{display:flex;flex-direction:column;align-items:center;padding:6px 8px 4px;text-align:center;}
+  #stage{position:relative;width:200px;height:200px;display:grid;place-items:center;}
+  .ripple{position:absolute;inset:18px;border-radius:50%;border:3px solid var(--green);opacity:0;}
+  #orb{position:relative;width:148px;height:148px;border-radius:50%;border:0;background:var(--green);cursor:pointer;display:grid;place-items:center;
+       box-shadow:0 0 0 7px #fff,0 0 0 11px var(--turmeric),0 14px 28px rgba(8,76,57,.28);transition:background .2s,transform .1s;}
+  #orb:active{transform:scale(.97);}
+  #orb:focus-visible{outline:4px solid var(--turmeric);outline-offset:8px;}
+  #orb svg{width:62px;height:62px;fill:#fff;}
+  #orb .bars{display:none;gap:6px;align-items:center;height:62px;}
+  #orb .bars i{display:block;width:9px;height:20px;border-radius:5px;background:#fff;}
+  .listening .ripple{animation:ripple 2s infinite;} .listening .ripple.r2{animation-delay:1s;}
+  .speaking #orb{background:var(--turmeric);} .speaking #orb svg{display:none;} .speaking #orb .bars{display:flex;}
+  .speaking #orb .bars i{background:#2B2100;animation:bar .8s ease-in-out infinite;}
+  .speaking #orb .bars i:nth-child(2){animation-delay:.15s} .speaking #orb .bars i:nth-child(3){animation-delay:.3s}
+  .thinking #orb{background:var(--dark);}
+  .paused #orb,.idle #orb{background:#6C8279;}
+  .denied #orb,.unsupported #orb{background:var(--chilli);}
+  @keyframes ripple{0%{transform:scale(.8);opacity:.55}100%{transform:scale(1.25);opacity:0}}
+  @keyframes bar{0%,100%{height:14px}50%{height:52px}}
+  #state{font-weight:700;font-size:1.25rem;min-height:1.7rem;margin-top:2px;}
+  #heard{min-height:1.6rem;margin-top:4px;font-size:1.12rem;color:var(--muted);max-width:640px;overflow-wrap:anywhere;}
+  #heard.live{font-style:italic;}
+  .row{display:flex;gap:10px;margin-top:8px;flex-wrap:wrap;justify-content:center;}
+  .chip{min-height:44px;padding:0 16px;border-radius:999px;border:1.5px solid #D3DED7;background:#fff;color:var(--ink);font:600 1rem inherit;font-family:inherit;cursor:pointer;}
+  .chip:focus-visible{outline:3px solid var(--turmeric);outline-offset:2px;}
+  .chip.on{background:var(--green);color:#fff;border-color:var(--green);}
+  #note{margin-top:6px;font-size:.88rem;color:var(--muted);max-width:560px;min-height:1.2rem;}
+  @media (prefers-reduced-motion:reduce){.ripple,.bars i{animation:none!important}}
+</style></head>
+<body>
+<div id="app" class="idle">
+  <div id="stage"><span class="ripple"></span><span class="ripple r2"></span>
+    <button id="orb" type="button">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 15a4 4 0 0 0 4-4V6a4 4 0 0 0-8 0v5a4 4 0 0 0 4 4zm6-4a1 1 0 1 0-2 0 4 4 0 0 1-8 0 1 1 0 1 0-2 0 6 6 0 0 0 5 5.91V19H9a1 1 0 1 0 0 2h6a1 1 0 1 0 0-2h-2v-2.09A6 6 0 0 0 18 11z"/></svg>
+      <span class="bars" aria-hidden="true"><i></i><i></i><i></i></span>
+    </button>
+  </div>
+  <div id="state" role="status" aria-live="polite"></div>
+  <div id="heard" aria-live="polite"></div>
+  <div class="row">
+    <button class="chip" id="langBtn" type="button"></button>
+    <button class="chip" id="soundBtn" type="button"></button>
+  </div>
+  <div id="note"></div>
+</div>
+<script>
+// ---- Streamlit custom-component protocol (no build step needed) ----
+function post(type, data){ window.parent.postMessage(Object.assign({isStreamlitMessage:true, type:type}, data||{}), "*"); }
+function setValue(v){ post("streamlit:setComponentValue", {value:v, dataType:"json"}); }
+function setHeight(){ post("streamlit:setFrameHeight", {height: document.getElementById("app").scrollHeight + 8}); }
+
+const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+const $ = id => document.getElementById(id);
+const S = {args:null, rec:null, want:true, listening:false, speaking:false, inflight:null, queue:[], lastReply:null,
+           recLang:'ta-IN', muted:false, lastErr:null, firstRender:true, inflightTimer:null};
+try{ S.recLang = localStorage.getItem('kadai.recLang') || 'ta-IN'; S.muted = localStorage.getItem('kadai.muted')==='1'; }catch(e){}
+const U = () => (S.args && S.args.ui) || {};
+
+function setState(st){
+  $("app").className = st;
+  const map = {idle:'tap', listening:'listening', thinking:'thinking', speaking:'speaking', paused:'paused',
+               denied:'denied', unsupported:'unsupported', network:'network'};
+  $("state").textContent = U()[map[st]] || '';
+  setHeight();
+}
+function currentState(){ return S.speaking ? 'speaking' : !S.want ? 'paused' : S.inflight ? 'thinking' : S.listening ? 'listening' : 'idle'; }
+function showHeard(t, live){ const h=$("heard"); h.textContent = t ? '“'+t+'”' : ''; h.className = live ? 'live' : ''; setHeight(); }
+function note(t){ $("note").textContent = t || ''; setHeight(); }
+
+// ---- listening: always on, restarts itself ----
+function startRec(){
+  if(!SR || S.listening || S.speaking || !S.want) return;
+  const r = new SR();
+  r.lang = S.recLang; r.continuous = true; r.interimResults = true; r.maxAlternatives = 1;
+  r.onstart = () => { S.listening = true; S.lastErr = null; setState(currentState()); };
+  r.onresult = ev => {
+    let interim = '';
+    for(let i = ev.resultIndex; i < ev.results.length; i++){
+      const res = ev.results[i], tx = res[0].transcript;
+      if(res.isFinal){ onFinal(tx.trim()); } else { interim += tx; }
+    }
+    if(interim) showHeard(interim.trim(), true);
+  };
+  r.onerror = ev => {
+    S.lastErr = ev.error;
+    if(ev.error === 'not-allowed' || ev.error === 'service-not-allowed'){ S.want = false; setState('denied'); note(U().denied_help); }
+    else if(ev.error === 'network'){ setState('network'); }
+  };
+  r.onend = () => {
+    S.listening = false;
+    if(S.want && !S.speaking){ setTimeout(startRec, S.lastErr === 'network' ? 3000 : 250); }
+    else if(!S.speaking){ setState(currentState()); }
+  };
+  S.rec = r;
+  try{ r.start(); }catch(e){ /* already started */ }
+}
+function stopRec(){ if(S.rec){ try{ S.rec.abort(); }catch(e){} } S.listening = false; }
+
+function onFinal(text){
+  if(!text || text.length < 2) return;
+  showHeard(text, false);
+  S.queue.push({id: Date.now()*1000 + Math.floor(Math.random()*1000), text: text});
+  flush();
+}
+function flush(){
+  if(S.inflight || !S.queue.length) return;
+  const item = S.queue.shift();
+  S.inflight = item.id;
+  setState('thinking');
+  setValue({id:item.id, text:item.text});
+  clearTimeout(S.inflightTimer);
+  S.inflightTimer = setTimeout(() => { S.inflight = null; setState(currentState()); flush(); }, 12000);
+}
+
+// ---- speaking: the reply is read aloud, mic pauses so it does not hear itself ----
+function voices(){ return window.speechSynthesis ? speechSynthesis.getVoices() : []; }
+function pick(prefix){ return voices().find(v => v.lang && v.lang.toLowerCase().startsWith(prefix.toLowerCase())); }
+function speak(reply){
+  const a = S.args || {};
+  if(!window.speechSynthesis || S.muted || a.speak_on === false){ afterSpeak(); return; }
+  let voice = null, lang = 'en-IN', text = reply.en;
+  if(a.speak === 'ta'){ voice = pick('ta'); if(voice){ lang = 'ta-IN'; text = reply.ta; } }
+  if(!voice){ voice = pick('en-IN') || pick('en'); if(a.speak === 'ta' && S.firstRender !== 'warned'){ note(U().no_tamil_voice); S.firstRender = 'warned'; } }
+  const u = new SpeechSynthesisUtterance(text);
+  u.lang = lang; if(voice) u.voice = voice; u.rate = 0.95;
+  S.speaking = true; stopRec(); setState('speaking');
+  let done = false;
+  const finish = () => { if(done) return; done = true; S.speaking = false; afterSpeak(); };
+  u.onend = finish;
+  u.onerror = ev => { if(ev && ev.error === 'not-allowed'){ note(U().unlock_help); } finish(); };
+  setTimeout(finish, 25000);
+  speechSynthesis.cancel(); speechSynthesis.speak(u);
+}
+function afterSpeak(){ setState(currentState()); startRec(); flush(); }
+
+// ---- controls ----
+function paintChips(){
+  $("langBtn").textContent = '🗣 ' + (S.recLang === 'ta-IN' ? U().lang_ta : U().lang_en);
+  $("soundBtn").textContent = S.muted ? '🔇 ' + U().sound_off : '🔊 ' + U().sound_on;
+  $("soundBtn").classList.toggle('on', !S.muted);
+}
+$("orb").addEventListener('click', () => {
+  try{ if(window.speechSynthesis) speechSynthesis.speak(new SpeechSynthesisUtterance('')); }catch(e){}  // unlock replies
+  if(S.want && (S.listening || S.inflight)){ S.want = false; stopRec(); setState('paused'); }
+  else { S.want = true; note(''); startRec(); }
+});
+$("langBtn").addEventListener('click', () => {
+  S.recLang = S.recLang === 'ta-IN' ? 'en-IN' : 'ta-IN';
+  try{ localStorage.setItem('kadai.recLang', S.recLang); }catch(e){}
+  paintChips(); stopRec(); setTimeout(startRec, 300);
+});
+$("soundBtn").addEventListener('click', () => {
+  S.muted = !S.muted;
+  try{ localStorage.setItem('kadai.muted', S.muted ? '1' : '0'); }catch(e){}
+  if(S.muted && window.speechSynthesis) speechSynthesis.cancel();
+  paintChips();
+});
+
+// ---- render from Streamlit ----
+function onRender(args){
+  S.args = args;
+  $("orb").setAttribute('aria-label', U().tap || '');
+  paintChips();
+  if(S.firstRender === true){
+    S.firstRender = false;
+    if(!SR){ S.want = false; setState('unsupported'); note(U().unsupported_help); }
+    else { setState('idle'); startRec(); setTimeout(() => { if(!S.listening && S.want) setState('idle'); }, 1500); }
+  }
+  const r = args.reply;
+  if(r && r.id !== S.lastReply){
+    S.lastReply = r.id;
+    if(r.for_id && r.for_id === S.inflight){ S.inflight = null; clearTimeout(S.inflightTimer); }
+    speak(r);
+  }
+}
+window.addEventListener('message', ev => { if(ev.data && ev.data.type === 'streamlit:render') onRender(ev.data.args || {}); });
+if(window.speechSynthesis){ speechSynthesis.onvoiceschanged = () => {}; speechSynthesis.getVoices(); }
+post("streamlit:componentReady", {apiVersion:1});
+setHeight();
+</script>
+</body></html>

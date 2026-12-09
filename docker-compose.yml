@@ -1,0 +1,19 @@
+services:
+  kadaivoice:
+    build: .
+    container_name: kadaivoice
+    ports:
+      - "8501:8501"
+    environment:
+      TZ: ${TZ:-Asia/Kolkata}
+      KADAI_SHOP_NAME: ${KADAI_SHOP_NAME:-Sri Murugan Stores}
+      KADAI_SHOP_NAME_TA: ${KADAI_SHOP_NAME_TA:-ஸ்ரீ முருகன் ஸ்டோர்ஸ்}
+      KADAI_SEED_DEMO: ${KADAI_SEED_DEMO:-1}
+      KADAI_RESET_DEMO: ${KADAI_RESET_DEMO:-0}
+      KADAI_DEFAULT_LANG: ${KADAI_DEFAULT_LANG:-both}
+    volumes:
+      - kadai_data:/app/data   # SQLite lives here and survives restarts
+    restart: unless-stopped
+
+volumes:
+  kadai_data:
